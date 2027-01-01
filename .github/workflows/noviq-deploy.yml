@@ -1,0 +1,103 @@
+name: Noviq Cloud Build & Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Noviq build job ID"
+        required: true
+      upload_token:
+        description: "Short-lived signed upload token"
+        required: true
+      callback_url:
+        description: "Noviq artifact upload endpoint"
+        required: true
+      root_dir:
+        description: "Repository root directory"
+        required: false
+        default: "."
+      output_dir:
+        description: "Built static output folder"
+        required: false
+        default: "auto"
+      build_script:
+        description: "NPM script to run"
+        required: false
+        default: "build"
+
+jobs:
+  build_and_ship:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify Noviq (Starting)
+        run: |
+          curl -fsSL -X POST "${{ inputs.callback_url }}?action=progress&progress=35&stage=Installing%20dependencies" \
+            -H "Authorization: Bearer ${{ inputs.upload_token }}" || true
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Fetch environment variables from Noviq
+        working-directory: ${{ inputs.root_dir }}
+        run: |
+          curl -fsSL "${{ inputs.callback_url }}?action=env" \
+            -H "Authorization: Bearer ${{ inputs.upload_token }}" -o .env.noviq
+          if [ -s .env.noviq ]; then
+            cp .env.noviq .env
+            cp .env.noviq .env.production
+          fi
+          rm -f .env.noviq
+
+      - name: Install dependencies & build
+        working-directory: ${{ inputs.root_dir }}
+        run: |
+          if [ -f package.json ]; then
+            if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+            curl -fsSL -X POST "${{ inputs.callback_url }}?action=progress&progress=65&stage=Building%20application" \
+              -H "Authorization: Bearer ${{ inputs.upload_token }}" || true
+            if [ -n "${{ inputs.build_script }}" ]; then
+              npm run "${{ inputs.build_script }}"
+            fi
+          fi
+
+      - name: Package & upload build artifacts to Noviq Edge
+        working-directory: ${{ inputs.root_dir }}
+        run: |
+          TARGET=""
+          OUT_REQ="${{ inputs.output_dir }}"
+          if [ "$OUT_REQ" != "auto" ] && [ -n "$OUT_REQ" ] && [ -f "$OUT_REQ/index.html" ]; then
+            TARGET="$OUT_REQ"
+          else
+            for candidate in dist out build public docs .; do
+              if [ -f "$candidate/index.html" ]; then
+                TARGET="$candidate"
+                break
+              fi
+            done
+          fi
+
+          if [ -z "$TARGET" ]; then
+            curl -fsSL -X POST "${{ inputs.callback_url }}?action=fail&message=No%20index.html%20found%20after%20build" \
+              -H "Authorization: Bearer ${{ inputs.upload_token }}" || true
+            exit 1
+          fi
+
+          cd "$TARGET"
+          curl -fsSL -X POST "${{ inputs.callback_url }}?action=progress&progress=78&stage=Uploading%20artifacts%20to%20Edge%20CDN" \
+            -H "Authorization: Bearer ${{ inputs.upload_token }}" || true
+          zip -rq /tmp/noviq-build.zip . -x "*.git*" "*node_modules/*"
+          curl -fsSL -X POST "${{ inputs.callback_url }}?action=upload" \
+            -H "Authorization: Bearer ${{ inputs.upload_token }}" \
+            -H "Content-Type: application/zip" \
+            --data-binary @/tmp/noviq-build.zip
+
+      - name: Notify Noviq (Build Failed)
+        if: failure()
+        run: |
+          curl -fsSL -X POST "${{ inputs.callback_url }}?action=fail&message=GitHub%20Actions%20build%20failed.%20Check%20the%20Actions%20tab%20in%20your%20repository%20for%20details." \
+            -H "Authorization: Bearer ${{ inputs.upload_token }}" || true
